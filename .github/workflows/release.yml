@@ -1,0 +1,19 @@
+name: Release report
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: xu-cheng/latex-action@v4
+        with:
+          root_file: main.tex
+          working_directory: report
+      - run: mv report/main.pdf HandyRobot_report.pdf
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: HandyRobot_report.pdf

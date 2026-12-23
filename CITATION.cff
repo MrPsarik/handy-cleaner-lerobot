@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+message: "If you use this work, please cite it using the metadata below."
+type: software
+title: "Handy Robot: sorting household clutter with YOLO and imitation learning"
+abstract: >-
+  A proof-of-concept robot built on a LeRobot SO-101 arm: a YOLO11s detector
+  recognises a toy or a piece of scrap paper, and an ACT policy trained for that
+  class picks the object up and drops it into the matching on-board bin.
+  TU/e Honors Academy, AI track, 2025-2026.
+authors:
+  - given-names: Aleksandr
+    family-names: Sharov
+    affiliation: Eindhoven University of Technology
+  - given-names: Rovshan
+    family-names: Ayyubov
+    affiliation: Eindhoven University of Technology
+  - given-names: Francisco
+    family-names: Fernández Gutiérrez
+    affiliation: Eindhoven University of Technology
+version: "1.0"
+license: Apache-2.0
+repository-code: "https://github.com/MrPsarik/handy-cleaner-lerobot"
+keywords:
+  - robotics
+  - imitation learning
+  - LeRobot
+  - SO-101
+  - ACT
+  - YOLO

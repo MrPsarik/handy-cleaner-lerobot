@@ -13,6 +13,9 @@ scrap paper in 26% (see [Results](#results)).
 
 TU/e Honors Academy, AI track, 2025–2026. Three-person team, tutor Bram Grooten.
 
+Full report: [`docs/HandyRobot_report.pdf`](docs/HandyRobot_report.pdf). LaTeX sources are in
+[`report/`](report/).
+
 ## Hardware
 
 | Part | Details |

@@ -1,0 +1,643 @@
+\documentclass[a4paper, table]{article}
+\usepackage[backend=biber,style=numeric]{biblatex}
+\usepackage{tikz}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{float}
+\usetikzlibrary{positioning,calc,arrows.meta}
+\definecolor{tuered}{RGB}{200,0,45}
+\addbibresource{References.bib}
+\input{General/Preamble} % Loads in the preamble 
+\input{General/Settings} % Loads in user defined settings   
+\begin{document}
+
+% Inserts the front page
+\input{Chapters/0. Frontpage}
+\newpage
+
+% Summary page
+\section*{Summary}
+\thispagestyle{empty}
+The Handy Robot is a proof-of-concept domestic robot that picks small objects off the floor and sorts them into on-board bins by category, built by a team of three in the TU/e Honors Academy AI track (2025-2026). It combines a LeRobot SO-101 arm, a custom 3D-printed mobile base, a YOLOv11s detector retrained on our own dataset for toys and scrap paper, and per-class Action Chunking Transformer (ACT) policies trained by imitation learning from teleoperated demonstrations on the TU/e HPC cluster.
+
+The integrated system runs the full loop autonomously: it detects an object, selects the matching policy, picks the object up, drops it in the correct bin and returns to monitoring. Topology optimization reduced the mass of the base from 4.2~kg to 1.8~kg, and the hardware costs under \euro 1{,}000 (excluding the laptop), compared with around \$2{,}000 for the closest commercial product. The report also documents what did not work: the policies generalize poorly beyond the demonstrated positions and objects, and recovery after a missed grasp is the main failure mode.
+
+\textbf{Code and demo videos:} \url{https://github.com/MrPsarik/handy-cleaner-lerobot}
+\newpage
+
+% Generates a ToC without page number
+{\hypersetup{linkcolor=black} % Keeps the ToC black even with non-black linkcolor
+\tableofcontents\thispagestyle{empty}}
+\newpage
+
+% Generates a list of symbols table
+%\input{Chapters/0. List of symbols}
+%\newpage
+
+\section{Introduction}
+Parents of young children know the routine: before running a vacuum robot, you have to walk around picking up the toys, drawings and small clutter from the floor yourself, which removes most of the point of having a vacuum robot in the first place. The Handy Robot, the system we built for this honors project, is a proof of concept for a domestic sorting robot that closes this gap. It identifies small objects on the floor and places them in the correct container before any cleaning happens, so that the cleaning step itself can stay fully autonomous. 
+
+The robot consists of two main parts. The first is a robotic arm, provided as a prebuilt LeRobot SO-101 kit, that does the picking up. The second is a mobile base, designed by us in CAD specifically for this project, that carries the arm, the two sorting bins and the servo motors with the wheels. Two cameras feed the system: one mounted near the front of the base with a view of the floor in front of the robot, and a second one close to the gripper with a top-down view used during the pickup itself. The lower camera feed enters an image classifier that assigns the visible object to a category, toy or scrap paper. Based on the classification the robot triggers an imitation learning policy, trained from human teleoperation, that picks the object up with the arm and drops it in the correct bin. 
+
+The goal of the project is not to ship a finished cleaning product. It is to show that a small team can put a working sorting robot together from off-the-shelf hardware and standard machine learning tools, and to find out where the actual hard parts of such a system are. The rest of this report describes the problem in detail, the hardware and software decisions we made, the methods we used for classification and motion, the results we got from the final prototype including the failure modes we did not anticipate, and what we would do next if the project continued. 
+
+\section{Problem Definition}
+\subsection{The Problem}
+Household clutter is the problem this project addresses, and specifically the clutter that builds up in homes with young children. Children leave toys on the floor when they finish playing, paper after drawing or writing, and a steady stream of small recyclable waste like cans and packaging during the day. The parent has to walk through the room, pick up each object and put it in the right place before the room can actually be cleaned. After a working day this is exactly the kind of task that drains time and energy, and over a week it adds up to several hours that most people would rather spend on something else. 
+
+Autonomous vacuum robots are the closest existing solution, but they solve a different sub-problem. A vacuum robot picks up dust and crumbs, not larger objects, and most consumer models do not classify what they see at all. When an object is in the way, the robot either pushes it, gets stuck on it or rolls over it. The owner has to pre-clean the floor before starting the vacuum, which removes most of the convenience the vacuum was meant to provide in the first place, and in the worst case the vacuum damages itself or the object by trying to roll over something it should have avoided. A vacuum robot solves the dust problem; it does not solve the clutter problem, and sometimes it makes the clutter problem more expensive. 
+
+\subsection{Research Question}
+
+The research question of the project follows directly from this gap: \textbf{how can an autonomous robot identify the different types of objects typically found in a child-occupied environment and sort them accordingly?} 
+
+Answering this means solving three sub-problems. First, the robot has to recognize what it sees from a camera image well enough to assign it to a category such as toy or scrap paper. Second, given a recognized object, it has to physically pick the object up with the arm and drop it in the correct bin without damaging it. Third, the whole system has to sit on a base that can store the sorted objects and that can eventually move through a room on its own. We treat autonomous room navigation as out of scope for this version of the prototype and discuss it as future work, but the base itself is built to support it later. 
+
+The combination of these sub-problems makes the project multidisciplinary. The recognition part is computer vision, the pickup is robotics and imitation learning (IL), and the base is mechanical design and embedded electronics. None of the three is hard in isolation given the tools available today: pretrained object detectors handle the vision side, LeRobot provides reference implementations of IL policies, and CAD together with a 3D printer covers most of the mechanical work. The hard part is integrating all three into a single physical system that actually runs the full pipeline reliably on real objects, on a one-year budget with three people. 
+
+\subsection{Competing Product}
+
+There is one consumer product that has started closing a related version of this gap and is worth comparing against our system: the Roborock Saros Z70, announced at CES in January 2025 and the first mass-produced robot vacuum to ship with an integrated robotic arm. The Z70 packs a foldable five-axis arm, two cameras (one on the chassis and one on the arm itself), and an arm that can lift items up to 300~g. 
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{Figures/SarosZ70.png}
+    \caption{Roborock Saros Z70 picking up a paper ball. Image: Roborock \cite{roborock_z70}.}
+    \label{fig:Competing product}
+\end{figure}
+
+As an engineering achievement it sits well above what a one-year student project can match, and we do not claim otherwise. The point of the comparison is that the Z70 solves a slightly different problem from ours and at a very different price point, which leaves a real gap our system addresses. The Z70 does not store what it picks up: it carries each object across the room to a user-defined zone on the floor (a Roborock-branded "Storage Box" or a "Shoe Storage Zone", configured through the manufacturer's app) and drops it there. That design fits the task of putting shoes back near the entrance and socks back near the laundry basket, but it does not sort clutter by category, and the recognized object set is small and vendor-controlled. 
+
+Our robot has onboard sorting bins, so the picked-up object stays with the robot, the destination is the category of the object rather than a fixed floor zone, and the classifier is retrained on our own dataset, which means a new category is a labelling and retraining job rather than a firmware update from the manufacturer. The cost gap is the third difference and the most important one for the framing of this project. The Z70 retails at around \$2{,}599 with a typical store price near \$2{,}000, while our entire prototype is built from a LeRobot SO-101 kit, a laptop we already had, hobby servos and 3D-printed parts, with a hardware bill under \euro 1{,}000. 
+
+This cost gap also suggests a product shape that we point to as future work: instead of replacing the existing robot vacuum, an arm-and-bins module like ours could be built as an add-on platform that pairs with a standard vacuum and handles only the pickup-and-sort step, leaving the actual cleaning to whichever vacuum the user already owns. Independent reviewers describe the Z70's pickup loop as slow and unreliable enough in everyday use that it is often faster to pick up the object by hand, which suggests the category is open even at the high end and there is room for systems that approach the problem from a different angle. 
+ 
+\section{Approach and Methods}
+
+\subsection{Overview}
+From the start of the project we worked with a set of LeRobot SO-101 robotic arms, purchased for this year's Honors AI track. The choice of platform was fixed before we formed the team, and working with these arms was the main reason we joined the project in the first place. The set contains a follower arm with 6 degrees of freedom (DOF) and a parallel gripper for picking up objects, and a leader arm of the same structure but with a gripper control handle used for teleoperation. The operator moves the leader arm by hand and the follower mirrors its joint positions in real time, which lets us record demonstrations as time-series of joint states paired with camera frames. LeRobot itself provides the recording pipeline, the dataset format, and reference implementations of several imitation learning policies that take these recordings and produce a model controlling the follower arm directly, so we did not have to build the training stack from scratch and could focus our effort on the parts of the system that are specific to our task.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{Figures/SO-101.png}
+    \caption{LeRobot SO-101 Arms}
+    \label{fig:so101}
+\end{figure}
+
+\subsection{Decisions and Justifications}\label{sec:decisions}
+The first decision was to mount the arm on a mobile base instead of bolting it to a table. A fixed arm can only sort objects in a small workspace in front of it, and we wanted a system that reads as a working prototype rather than a desk demo with two bins next to it. The base carries the arm, the sorting bins, the servo controllers and the drive wheels, and it leaves a clear path for further development, such as adding a Raspberry Pi with an AI module to run from the battery, moving between multiple pickup zones or returning to a docking station. Building the base also forced us to think about base stability, weight distribution and cable routing early, which we would have had to discuss anyway as soon as the system needed to move. 
+
+For the arm policy we chose imitation learning (IL). IL is a machine learning approach where an agent learns a task by observing and mimicking demonstrations from an expert, and in our case the expert is the team member who teleoperates the leader arm. IL fits our constraints because we needed to prototype a proof of concept quickly in a small team, and the task of picking objects from varying positions in front of the robot and placing them in the correct bin is hard to specify with a handwritten reward function. Reinforcement learning (RL) in simulation was the alternative, but it would have required building an accurate simulator of the SO-101, tuning a reward, running many hours of training and then solving the sim-to-real transfer problem, which is a hard task on its own. None of that fits a one-year Honors project with three people. With IL we can iterate fast, because 50 to 100 demonstrations recorded from a spread of starting positions are enough for the policy to generalize to the small workspace with usable accuracy, and adding a new behaviour means recording new demonstrations rather than retuning a reward. 
+
+The software system is split into two stages: a vision model that classifies the object in front of the robot, and the motion model that produces the joint trajectory for picking the object and placing it in the correct bin. As the motion model we use the Action Chunking Transformer (ACT), one of the reference policies shipped with LeRobot. Instead of training one ACT policy that handles all objects, we train a separate ACT policy for each object type and dispatch to the right one based on the classifier output: a simple if-else picks the policy for scrap paper or the policy for the toy and runs it for the current pickup. The dispatch sits outside the policies themselves, because conditioning ACT on an external class label would have meant changing the LeRobot internals more than was practical in our time budget. We did look at forking the relevant parts of the codebase, but the change was too invasive to land cleanly, and we preferred to spend the time on data collection and tuning. 
+
+There are two reasons we still think the split is worth it. The destination of an object depends only on what the object is and not on how the arm has to move, so asking a single policy to learn both the "what" and the "how" from raw pixels needs more demonstrations per class to converge. Decoupling also lets us iterate on each component independently: we can retrain the classifier on new object categories without touching the motion policies, and we can collect more demonstrations to improve the motion for one object without re-labelling vision data or disturbing the other policy. 
+
+For the classifier we used YOLO (You Only Look Once), a one-stage object detector that produces bounding boxes and class probabilities in a single forward pass. We started from a YOLOv11s model pretrained on a large general-purpose object dataset and retrained it on our own dataset to distinguish our object classes. YOLO was a practical choice for three reasons. It runs in real time on the laptop that sits near the robot and connects to the arm and the cameras through a USB hub, which the pickup loop needs in order to react before the scene changes. It has a mature training pipeline that takes a labelled image dataset and produces a deployable model in a few hours, so we could get a first working detector in days rather than weeks. And the pretrained weights gave us a strong starting point, which matters because the custom dataset we were able to collect ourselves is small. The dataset collection, the augmentations we applied and the retraining procedure itself are described in the main part of the report. 
+With these architectural decisions made, the project could now be divided into three main engineering challenges:
+
+\begin{enumerate}
+    \item Developing a vision model capable of recognizing the object in front of the robot from a camera image and assigning it to the correct category.
+    
+    \item Creating a reliable manipulation system that could physically pick up the object and place it into the correct bin using imitation learning.
+    
+    \item Designing a physical platform that was stable, compact, and functional enough to carry the robotic arm, sorting bins, electronics, and cameras while still remaining practical for future mobility.
+\end{enumerate}
+
+The following sections describe how each of these challenges was approached in practice. We start with the object classification pipeline, then cover the imitation learning policies used to control the robotic arm, and finally describe the design and optimization of the mobile base that ties the system together.
+%As a parallel experiment we will also train a single ACT policy on demonstrations of both objects, without a classifier in front of it. ACT receives the camera frames as part of its input, so in principle it can learn to distinguish the two objects and pick the correct bin on its own. Whether this works in practice on a dataset of our size, and how it compares against the split architecture in success rate and in the number of demonstrations needed, is one of the questions we want the main part of the report to answer. 
+
+ 
+ \section{Core Components Development}
+\subsection{Object Classification}
+% Describe the object classification task/problem relevant to your project.
+% Include: dataset, classes, methodology choices, and motivation.
+
+The object classification subsystem is responsible for allowing the robot to visually understand what object is placed in front of it before triggering the correct sorting behaviour. In practice, this means detecting the object using the lower camera mounted on the base and assigning it to one of the predefined categories: toy or scrap paper. The detector was also trained on a third class, recyclable, as groundwork for a future sorting category; it does not yet have a corresponding motion policy. Once an object is recognized, the system can launch the corresponding imitation learning policy that controls the robotic arm and places the object into the correct bin. To achieve this, a custom computer vision pipeline was developed using a YOLO-based object detector trained on a dataset collected entirely by the team.
+
+\subsubsection{Dataset Collection}
+
+Since no existing dataset matched the exact requirements of the project, all training data was collected manually by the team. The dataset was generated by recording videos of the objects placed in different environments and under different lighting conditions, after which every 5th frame was extracted automatically and added to the dataset.
+
+This approach had both advantages and disadvantages. The main advantage was speed and convenience, as many images could be generated very quickly without manually taking thousands of separate photographs. It also naturally introduced variation in object orientation and camera angle, while recording.
+
+However, this method also introduced drawbacks. Since consecutive video frames are visually very similar, many extracted images contained nearly identical object positions. In addition, some extracted frames contained blur due to camera movement during recording. Despite these limitations, the approach was considered acceptable for the scope of this proof of concept project because it allowed the dataset to be created efficiently within the available timeframe.
+\begin{figure}[H]
+    \centering
+
+    \begin{minipage}{0.3\linewidth}
+        \centering
+        \includegraphics[width=\linewidth]{Figures/Object_Classification_Images/1_frame_toy_000001.jpg}
+    \end{minipage}
+    \hfill
+    \begin{minipage}{0.3\linewidth}
+        \centering
+        \includegraphics[width=\linewidth]{Figures/Object_Classification_Images/2_frame_toy_000031.jpg}
+    \end{minipage}
+    \hfill
+    \begin{minipage}{0.3\linewidth}
+        \centering
+        \includegraphics[width=\linewidth]{Figures/Object_Classification_Images/3_frame_toy_000085.jpg}
+    \end{minipage}
+
+    \caption{Example dataset images showing different lighting conditions, object orientations, and environments.}
+    \label{fig:object_classification_dataset_examples}
+\end{figure}
+
+When collecting the dataset, special attention was given to lighting variation. Images were intentionally recorded in brighter and darker conditions, with shadows and different room lighting setups, so that the model would generalize better to real household environments instead of only performing well in one fixed setup.
+
+\subsubsection{Dataset Labelling}
+
+The images were manually labelled using Label Studio, an open-source annotation tool \cite{labelstudio}. Label Studio was chosen because it is easy to use, works well with image datasets, and supports export formats directly compatible with YOLO training pipelines.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.8\linewidth]{Figures/Object_Classification_Images/Label_Studio.png}
+    \caption{Example of the annotation process in Label Studio with manually drawn bounding boxes.}
+    \label{fig:label_studio_annotation}
+\end{figure}
+
+\subsubsection{Dataset Splitting and Sampling}
+
+The final dataset contained about 1{,}000 images, including augmented copies. After labelling, the dataset was split into training and validation sets using an 85--15 split. A test set was intentionally not created. Normally, a dedicated test set is important for unbiased model evaluation, but in this project the dataset size was already relatively small. Since the main goal of the project was to maximize practical performance for the proof of concept rather than focusing on model evaluation, we prioritized keeping as much data as possible available for training.
+
+To preserve class balance between the two splits, stratified sampling was used. This ensured that all lighting categories appeared proportionally in both the training and validation sets. However, after training the model, we realized that this approach may have introduced data leakage due to the way the dataset was generated. Because the dataset originated from extracted video frames, many visually similar frames existed next to each other in time. With stratified random sampling, some nearly identical frames may have ended up in both the training and validation sets. This can artificially increase validation performance because the model may effectively see extremely similar images during training and validation.
+
+Although we became aware of this after training, we decided to keep the current model because the resulting system already performs reliably in the scenarios we have tested it in. Retraining the entire model with a new split would require more time that was outside the project schedule. Nevertheless, we identified a possible improvement for future work. Instead of random stratified sampling, a time separated split could be used, where earlier video frames are assigned to the training set and later frames to the validation set. For example, the first 85\% of frames from a recording could be used for training, while the remaining 15\% are reserved for validation. This would significantly reduce leakage between the two datasets.
+
+\subsubsection{Choice of Object Detection Model}
+
+For the object detector itself, we chose YOLO, which stands for You Only Look Once \cite{redmon2016yolo}. More specifically, we used a pretrained YOLOv11s model. YOLO was selected mainly because it is very easy to use and integrate into projects, especially for rapid prototyping. The framework already provides pretrained weights, simple training commands, and many ready-to-use examples online \cite{ultralytics_yolo11}. It is also one of the most widely used object detection systems, meaning there is extensive documentation, tutorials, and community support available when problems occur.
+
+We also looked at newer transformer-based object detection models such as RF-DETR \cite{roboflow_rfdetr}. These newer models have shown strong performance in recent research, but they are still relatively new and require significantly more engineering effort to train, integrate, and debug properly. Compared to YOLO, they also have less documentation and a relatively less supported ecosystem. Because of this, using RF-DETR would have required significantly more time spent on understanding how to use the framework itself before we could even begin integrating it into the robot pipeline. This made YOLO an obvious choice for us considering that we have a limited timeframe.
+
+\subsubsection{Training Results}
+
+The model was trained for up to 120 epochs with early stopping (patience of 30 epochs), at an input size of 896 pixels and a batch size of 4. We used the default Ultralytics augmentations: colour jitter in HSV space, translation, scaling, horizontal flips, mosaic, random erasing and RandAugment. After training, the final model achieved the following validation metrics:
+
+\begin{table}[H]
+    \centering
+    \begin{tabular}{lc}
+        \toprule
+        \textbf{Metric} & \textbf{Value} \\
+        \midrule
+        mAP@50 & 0.99 \\
+        mAP@50--95 & 0.78 \\
+        Recall & 0.99 \\
+        Precision & 0.99 \\
+        \bottomrule
+    \end{tabular}
+    \caption{Validation metrics of the final YOLO object detection model.}
+    \label{tab:yolo_validation_metrics}
+\end{table}
+
+These are standard object-detection metrics, but they may not be familiar to every reader, so we explain each one here. All four range from 0 (worst) to 1 (best).
+
+\textbf{Precision} measures how often the model is correct when it makes a detection. Out of every object it labelled as a given class, it is the fraction that really belonged to that class. We scored 0.99, so when the model claims to have found an object of a certain type it is right about 99\% of the time and rarely raises a false alarm. \textbf{Recall} measures the other direction: out of all the objects that were actually there, the fraction the model managed to find. Our score of 0.99 means it misses only around 1\% of the objects present.
+
+The other two metrics go a step further and also check how accurately each object's position was predicted. Position accuracy is measured with Intersection over Union (IoU), the area where the predicted bounding box overlaps the real one divided by the area covered by the two boxes together (their union), and a detection counts as correct only once that overlap is large enough. \textbf{mAP@50} (mean Average Precision at an overlap of 50\%) accepts a box once the overlap reaches 50\% and then averages the result across all classes into one overall score. We scored 0.99, so with this lenient requirement the model finds and correctly labels almost every object. \textbf{mAP@50--95} is the strict version. Instead of a single 50\% threshold it averages the score over ten thresholds from 50\% up to 95\%, which rewards boxes that match the object very tightly, so it is always lower. Our value here was 0.78, meaning the objects are reliably detected but the boxes are not always pixel-perfect. For our task that is fine, since we only need to know what the object is and roughly where it is.
+
+These results show that the detector separates our objects well on the collected data. Precision matters most for us, because the predicted class decides which bin the robot drops the object into. The scores should be read with the caveats above in mind: validation frames come from the same videos as the training frames, and each class is represented by very few physical objects, so the numbers describe performance on these objects in these rooms rather than on unseen household items.
+
+\begin{figure}[H]
+    \centering
+
+    % Top row
+    \begin{minipage}{0.48\linewidth}
+        \centering
+        \includegraphics[width=\linewidth]{Figures/Object_Classification_Images/results.png}
+        \caption*{(a) YOLO training results}
+    \end{minipage}
+    \hfill
+    \begin{minipage}{0.48\linewidth}
+        \centering
+        \includegraphics[width=\linewidth]{Figures/Object_Classification_Images/confusion_matrix_normalized.png}
+        \caption*{(b) Normalized Confusion matrix}
+    \end{minipage}
+
+    \vspace{0.5cm}
+
+    % Bottom row
+    \begin{minipage}{0.48\linewidth}
+        \centering
+        \includegraphics[width=\linewidth]{Figures/Object_Classification_Images/val_batch2_labels.jpg}
+        \caption*{(c) Ground truth bounding boxes}
+    \end{minipage}
+    \hfill
+    \begin{minipage}{0.48\linewidth}
+        \centering
+        \includegraphics[width=\linewidth]{Figures/Object_Classification_Images/val_batch2_pred.jpg}
+        \caption*{(d) Predicted bounding boxes}
+    \end{minipage}
+
+    \caption{Training and validation results of the YOLO object detection model. The top row shows the training metrics and confusion matrix, while the bottom row visualizes the ground truth and predicted bounding boxes on validation samples.}
+    \label{fig:yolo_combined_results}
+
+\end{figure}
+
+\subsubsection{Limitations of the Classifier}
+
+It is important to note that the classifier was designed as a proof of concept and might not be able to fully generalize to a real-world scenario. Due to practical limitations, the toy category was represented by only one physical object. This means that the model may not generalize well to every possible toy in a real home environment. Achieving that level of generalization would require a much larger and more diverse dataset containing many different examples of each category. Collecting and annotating such a dataset was outside the scope of this project. However, the system was able to recognize the trained objects, trigger the correct imitation learning policy, and sort the object into the correct bin, which successfully demonstrated the core concept of the project.
+
+\newpage
+ 
+\subsection{Imitation Learning}
+
+The imitation learning (IL) part of the project turns camera frames and joint positions into arm trajectories that pick an object from the floor and drop it in the correct bin. We used the LeRobot framework end-to-end: installation, teleoperation, dataset recording, training and policy execution all live inside LeRobot. The policy we trained is Action Chunking with Transformers (ACT) \cite{zhao2023act}, one of the reference policies shipped with the framework. This subsection covers the setup, the data collection, the choice of policy, the results, and the limitations we found.
+
+\subsubsection{Setup}
+
+We installed LeRobot following the official guide \cite{lerobot_install} on a native Ubuntu machine, since the Windows Subsystem for Linux route fails on a known kernel-related dependency issue \cite{lerobot_wsl_issue}. We then assembled and calibrated the SO-101 arms following the manufacturer's guide \cite{lerobot_so101} and went through the LeRobot teleoperation and dataset recording tutorial \cite{lerobot_il_robots}. Teleoperation is the entry point of the whole IL pipeline: one of us moves the leader arm by hand, the follower arm mirrors the joint positions in real time, and LeRobot records the joint states together with synchronized camera frames into a dataset that can be replayed and used for training.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{Figures/assembly.png}
+    \caption{Assembly}
+    \label{fig:assembly}
+\end{figure}
+
+\subsubsection{Data Collection}
+
+Data collection went through two setups, each with its own purpose. The first was a tabletop pick-and-place task, meant to find out how much data ACT needs before it produces a usable pick. The follower arm was pinned to a table, a container was placed on the side, and the task was to pick up a small object in front of the arm and drop it into the container. For almost all recordings we used a small tea bag box, because its flat profile lets the parallel gripper close around it without fine alignment. All episodes started with the box in roughly the same spot, within a radius of two to three centimeters, and we varied the number of episodes and how tightly the starting position was constrained.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{Figures/setup1.png}
+    \caption{Tabletop set-up}
+    \label{fig:setup_tabletop}
+\end{figure}
+
+The second setup moved data collection onto the mobile base, where the pickup area in front of the robot is much larger than a single spot. How we covered it depended on the object. The scrap paper is a crumpled ball that looks the same from every side, so its demonstrations vary only the position: we taped a cardboard panel in front of the base, drew a 3$\times$3 grid on it and recorded episodes from each of the nine positions. The toy is not symmetric, and the grasp depends on how it is turned relative to the arm, so its demonstrations vary the orientation instead: the toy was placed in one central position in eight orientations, with about ten episodes each. Table~\ref{tab:act_training} summarizes the final datasets and training runs.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{Figures/setup2.png}
+    \caption{Grid set-up on the mobile base}
+    \label{fig:setup_base}
+\end{figure}
+
+Our datasets quickly outgrew the laptop we started training on. Training on about one hundred episodes took close to two days on its GTX 1060 Mobile, which made iteration too slow. We therefore moved training to the TU/e HPC cluster, where a SLURM job script requests a GPU node (an RTX 2080 Ti) and runs the LeRobot training command. Getting it to run stably took some debugging: the DataLoader worker processes crashed on the cluster nodes, most likely because the nodes have little shared memory for passing decoded video frames between processes, so the cluster runs loaded data in the main process (\texttt{num\_workers=0}) and used mixed precision. We tried the A30, V100, L4 and RTX 2080 Ti nodes and trained on the RTX 2080 Ti, which processed two to three times as many samples per second as the laptop's GTX 1060. For the final datasets we switched once more, to a laptop with an RTX 3070 Mobile, which in practice turned out faster than the cluster and had no queue: the 40{,}000-step scrap-paper policy trained in about one and a half hours.
+
+\begin{table}[H]
+    \centering
+    \begin{tabular}{lcc}
+        \toprule
+        & \textbf{Toy} & \textbf{Scrap paper} \\
+        \midrule
+        Demonstrations & 81 episodes & 60 episodes \\
+        Variation & 1 position, 8 orientations & 9 positions (3$\times$3 grid) \\
+        Frames (30 fps) & 48{,}484 & 32{,}472 \\
+        Training steps & 50{,}000 & 40{,}000 \\
+        \bottomrule
+    \end{tabular}
+    \caption{Final ACT datasets and training runs. Both policies use two cameras (front and top, 640$\times$480), a chunk size of 100, a batch size of 8 and a learning rate of $10^{-5}$, and were trained on a laptop with an RTX 3070 Mobile.}
+    \label{tab:act_training}
+\end{table}
+
+\subsubsection{Policy Choice}
+
+ACT \cite{zhao2023act} is a conditional variational autoencoder over short action chunks: at each step the model takes the current camera frames and joint positions and predicts a short sequence of future actions rather than a single next action. This makes the resulting trajectories smoother and more tolerant of the non-stationarity in human demonstrations.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{Figures/act.png}
+    \caption{ACT Architecture}
+    \label{fig:act_architecture}
+\end{figure}
+
+LeRobot ships several policy families: the IL family (ACT, Diffusion Policy, VQ-BeT), the reinforcement learning family (TD-MPC, HIL-SERL) and the vision-language-action (VLA) family (SmolVLA, Pi0, Pi0.5, Wall-X, X-VLA). We did not benchmark them against each other ourselves. The choice of ACT followed the LeRobot maintainers' own recommendations \cite{lerobot_agent_guide} combined with three constraints of our setup.
+
+The first constraint is hardware. The laptop GPU has six gigabytes of VRAM, and for machines under eight gigabytes the LeRobot Agent Guide recommends ACT, with Diffusion Policy as a possible alternative. SmolVLA only becomes the recommended default at twelve to sixteen gigabytes, and the larger VLA models become comfortable only at twenty-four gigabytes or more \cite{lerobot_agent_guide}. The cluster has more VRAM, but we wanted a policy that could also be retrained on the laptop. The second constraint is the task. Ours is single-task grasp-and-place, and the guide singles this case out, calling ACT ``still often the best ROI'' even on machines that can run the VLA models. The VLA models target multitask behaviour conditioned on natural-language instructions, which we do not need, since the classifier already routes each object to the correct policy. The third constraint is data. ACT was designed for roughly fifty to one hundred teleoperated demonstrations \cite{zhao2023act}, which matches what we could realistically record by hand, while the VLA models would have shifted the work from training our own policy to fine-tuning a large pretrained checkpoint. Diffusion Policy and VQ-BeT sit in the same IL family and both run on our hardware, but the documentation does not present them as the default for SO-101 grasp-and-place, and once ACT produced usable trajectories we did not have time for a controlled comparison.
+
+As explained in Section~\ref{sec:decisions}, we train one ACT policy per object class and let the classifier output select which one to run, instead of feeding the class label into a single ACT model, which would have required invasive changes across the LeRobot dataset, recording, training and inference code. The full IL code, including the recording scripts, calibration files and the dispatch loop, is available in our GitHub repository \cite{handy_cleaner_repo}.
+
+\subsubsection{Results}
+
+The final state of the IL work is a per-class ACT policy that, starting from the positions and orientations covered by its demonstrations, picks the demonstrated object and places it in the correct bin. The integrated loop runs reliably enough to demonstrate in person, although we did not record a formal trial-count success rate. Across both setups we made four observations.
+
+First, the policy is tied to the spatial region it was trained on. On the tabletop, the success rate dropped fast outside the two to three centimeter radius. The recordings happened in our project room (AREA/510), and a small home test on a different table surface and background still worked, but visibly less smoothly. Second, the policy reacts more to object shape than to colour. It was trained only on the tea bag box but was willing to try other objects in the same spot. A piece of cheese, yellow like the box, confused it more than expected: the shape was different enough that the gripper closed at the wrong height. A Pampers box that never appeared in the data was still attempted. Our reading is that ACT relies more on object shape and gripper-relative geometry than on colour, although we did not run the controlled experiment that would prove this. Third, placement is much less precise than picking. The policy did not seem to care where exactly in the container it dropped the object, which suggests the container shape was not clearly readable from the camera image and the policy mostly learned to open the gripper over roughly the right region.
+
+Fourth, and most important, the dominant failure mode is recovery after a missed pick rather than the pick itself. On the first base, with the bins at the rear, a missed grasp made the policy reset toward the next attempt with a sudden, jerky motion that shook the whole base. Lowering the frame rate of the policy execution loop smoothed the commanded trajectories, but that only treated the symptom. The underlying problem was geometric: the arm had to lift the object high and swing it backwards over the chassis, and this long trajectory gave the policy more chances to deviate, which on a tall, narrow base was enough to destabilize the robot. This was the trigger for the second base design with side-mounted bins, described in the Base Design section.
+
+We also tried to smooth the execution with temporal ensembling, an ACT inference mode that queries the policy at every control step and averages the overlapping action chunks, weighting older predictions more \cite{zhao2023act}. On the GTX 1060 laptop that runs the robot, per-step inference lowered the control frequency, and the averaging lagged behind the arm during the reach, so the gripper stopped short of the object. We went back to plain chunked execution. Temporal ensembling pays off mainly in high-frequency fine manipulation, while a single pick-and-place motion like ours is better served by executing each predicted chunk directly.
+
+\subsubsection{Limitations and Future Directions}
+
+Most limitations of the IL setup come from the same property of behaviour cloning: the policy can only be as good as the demonstrations it was trained on. The first is workspace generalization. The policy is reliable for the positions and orientations it was shown and degrades outside them or on a different surface, and covering a larger area requires demonstrations that scale linearly with its size, so hand collection eventually stops being practical. The second is object generalization. Each policy was trained on essentially one physical instance per class (one toy and one paper ball in the final pipeline), and category-level generalization would need many instances per class, recorded in many positions. The third is failure recovery. Teleoperators naturally record only successful attempts, so the dataset contains almost no examples of what to do after a miss, which is exactly where the jerky resets come from. The fourth is methodological: neither the choice of ACT over the other IL policies nor the split per-class architecture over a single class-conditioned ACT was measured on our own data. Together, these point to a gap between our prototype and a system that handles a real living room that is mainly about data rather than algorithms.
+
+Two directions match these limitations. The first is human-in-the-loop training, which directly addresses failure recovery. LeRobot includes HIL-SERL (Human-in-the-Loop Sample-Efficient Robotic Learning) \cite{lerobot_agent_guide}, where the operator takes over with the leader arm when the policy is about to make a mistake, performs the correction and hands control back. The corrected trajectories feed back into training and populate exactly the part of the state space where ACT currently fails. The second direction is simulation, which addresses workspace and object generalization. A simulated SO-101 in a physics engine such as MuJoCo or NVIDIA Isaac Sim could generate demonstrations across far more positions, orientations, lighting conditions and backgrounds than we can record by hand. LeRobot already supports simulated benchmarks such as LIBERO and MetaWorld through \texttt{lerobot-eval} \cite{lerobot_github}, so a simulated SO-101 task could use the same interface, and a policy trained on synthetic data could then be fine-tuned on a smaller real dataset. We did not go this route because building a faithful simulator of our base, arm and camera placement was outside our time budget.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{Figures/sim.png}
+    \caption{ACT policy on ALOHA environment}
+    \label{fig:simulation}
+\end{figure}
+
+The two directions complement each other. Simulation scales coverage of positions and visual variation, while human-in-the-loop training covers failure recovery and edge cases, which are exactly what simulation models worst. A reasonable second iteration would use simulation to scale the success demonstrations into the thousands, then use HIL-SERL on the real robot to harden the policy against failures that only show up on physical hardware. Benchmarking ACT against Diffusion Policy and VQ-BeT, and the split architecture against a single class-conditioned ACT, would be the first measurements to add.
+\newpage
+
+\subsection{Base Design}
+The mobile base was designed in Siemens NX \cite{siemens2019nx} and 3D printed on the TU/e Innovation Space printers. It carries the arm, two collection bins for the sorted objects and three wheels: two powered rear wheels and a passive front wheel that acts as a pivot. Two designs were produced and printed over the course of the project.
+
+\subsubsection{Common Parts}
+Both designs share three main components: the arm holder, the wheel layout and the camera holder. The \textbf{arm holder} is shaped to the base of the SO-101 and holds it firmly in place. It sits in the middle of the base, so that movements of the arm and of the base disturb the balance as little as possible, and the arm can additionally be bolted down if more stability is needed. The goal is that the arm can reach as far as possible with a load without coming loose from its socket or tipping the base over, which was checked with the static stability analysis in MATLAB described below. When the base moves, the arm is retracted to keep the robot stable in dynamic situations. All parts were printed in PLA.
+
+The \textbf{wheels} are arranged as a tricycle. The two powered rear wheels let the robot turn on the spot, while the front wheel only acts as a pivot and needs no traction, so it is a spherical wheel that can roll in any direction. This layout keeps the number of servos, and therefore the cost, as low as possible. We also wanted the base to be as small as possible, but a wide wheelbase is needed for stability, so the MATLAB analysis was used to find the wheel distances that keep the base statically stable. The result is a small and cheap base with enough stability.
+
+The \textbf{camera holder} has the most constrained placement, because this camera feeds the object classifier: without a good view of the floor in front of the robot, the classifier cannot find objects to sort. The camera has to sit in front of the arm to see the area ahead, and since it is not a wide-angle camera, it should be as far back as possible to widen its field of view. The chosen position is just in front of the arm and above the front wheel, as close to both as possible without interfering with them. This gives the widest possible view while keeping the front of the robot short, which increases the usable reach of the arm.
+
+\subsubsection{MATLAB Stability Analysis}
+To check that the base is statically stable, a MATLAB script computes the normal forces at the front and rear wheels under realistic operating conditions. The model treats the base as a rigid body in static equilibrium with three contact points, the three wheels. The arm is centred between the two rear wheels, so these can be modelled together as a single rear axle. The equilibrium is governed by two equations, with all distances measured from a pivot point at the arm's position. The first is the vertical force balance:
+
+\[
+F_{\text{rear}} + F_{\text{front}} = F_{\text{payload}} + F_{\text{arm}}
+\]
+
+The second is the moment balance about the pivot point:
+
+\[
+  -d_{\text{rear}} \cdot F_{\text{rear}} +
+    d_{\text{front}} \cdot F_{\text{front}} =
+    d_{\text{payload}} \cdot F_{\text{payload}} -
+    d_{\text{CenterOfMass}} \cdot F_{\text{arm}}
+\]
+
+where:
+\begin{itemize}
+    \item $F_{\text{rear}}$ is the combined reaction force of both rear wheels;
+    \item $F_{\text{front}}$ is the reaction force of the front wheel;
+    \item $F_{\text{arm}}$ is the combined weight of the arm and the base;
+    \item $F_{\text{payload}}$ is the weight of an object held by the arm at maximum extension;
+    \item $d$ is the distance from the pivot point to the point where the corresponding force acts.
+\end{itemize}
+
+The two equations are solved together as a linear system. The base is stable when both reaction forces are non-negative, since a negative reaction would mean that a wheel lifts off the ground. The script was run for a range of wheel distances and with slightly exaggerated payloads to leave a safety margin. The critical case was the rear axle, because with the arm extended forward the robot tends to tip over the front wheel. The rear reaction should therefore not only be positive but comfortably above zero, which also gives the powered rear wheels more traction. \autoref{tab:StabilityResults} shows the results for the final design.
+
+\begin{table}[H]
+    \centering
+    \begin{tabular}{lc}
+        \toprule
+        \textbf{Output} & \textbf{Value} \\
+        \midrule
+        $F_{\text{rear}}$ (rear axle) & 11.250 N \\
+        $F_{\text{rear}}$ (per rear wheel) & 5.625 N \\
+        $F_{\text{front}}$ (front wheel) & 13.750 N \\
+        Stability status & Stable \\
+        \bottomrule
+    \end{tabular}
+    \caption{Output of the MATLAB stability analysis for the final design}
+    \label{tab:StabilityResults}
+\end{table}
+
+Both reaction forces are positive and the rear reaction is well above zero, so the base is statically stable with a margin. The analysis does not cover vibrations or dynamic loads, which is why real-life testing was still needed, as described in the results below.
+
+\subsubsection{Topology Optimization}
+The geometry of the base was created with the topology optimization tool in Siemens NX \cite{li2022topology}, which maximizes stiffness while minimizing material, and with it the mass, print time and cost of the base. The loads applied in the optimization are shown as arrows in \autoref{fig:TopologyOpt}: the normal forces at the wheels, the weights of the camera and the storage bins and, as the largest load, the weight of the arm, all computed with the MATLAB script. A gravity load accounts for the weight of the base itself, and a fixed constraint at the arm position anchors the model.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.9\linewidth]{Figures/TopologyOptimization.png}
+    \caption{Topology optimization}
+    \label{fig:TopologyOpt}
+\end{figure}
+
+The optimization identifies the regions of the body that carry little or no load, and these are removed. We ran several iterations, correcting mistakes in the setup and tuning parameters such as the mass target until the result offered a good balance between stiffness and mass reduction. Each result was cleaned up, printed and tested on the real robot to confirm that it was stable and rigid enough, and the cycle was repeated until a printed version passed, because some problems only appear in physical testing. The resulting base has an organic shape that follows the load paths, and the turnaround for a printed base, which was dominated by the queue for the university printers rather than by the printing itself, dropped from about three weeks to under two. In a commercial product, the same savings in material and print time would directly reduce the production cost.
+
+\subsubsection{Design 1: Rear Bins}
+\autoref{fig:RearStorageDesign} shows the first design, with the bins at the rear, which makes the base long and narrow. The design worked mechanically, but testing with the imitation learning policies revealed a problem: to drop an object, the arm had to lift it over the chassis and swing it backwards. When a pick failed, the policy jerked the arm back toward its starting position, which shook the whole structure, and the same happened when two objects were in view of the camera. As discussed in the Imitation Learning section, the policy tries to return to its initial position as fast as possible, and the long overhead trajectory amplified this.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.7\linewidth]{Figures/RearStorage.png}
+    \caption{Design 1 with rear bins}
+    \label{fig:RearStorageDesign}
+\end{figure}
+
+\subsubsection{Design 2: Side Bins}
+\autoref{fig:SideStorageDesign} shows the second design, made specifically to solve this problem. The bins were moved to the sides of the arm and slightly forward, where the arm can reach them with a short lateral motion. Because the chassis no longer needed to be long, the wheels were moved forward, the front wheel was made smaller, and the camera was raised and moved back slightly for a better field of view.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.7\linewidth]{Figures/Side Storage.png}
+    \caption{Design 2 with side bins}
+    \label{fig:SideStorageDesign}
+\end{figure}
+
+\subsubsection{Design Comparison}
+\autoref{tab:DesignComparison} compares the two designs. Because design 2 has fewer parts, it requires less print time and fewer printer slots, and the shorter chassis brings the arm closer to the front edge, which gives the arm more usable workspace and improves the camera's view of the floor in front. Design 2 is also more compatible with the imitation learning policies, since the side-mounted bins remove the overhead trajectory that caused the chassis to shake on design 1. Taken together, design 2 is clearly the better design.
+
+\begin{table}[H]
+    \centering
+    \begin{tabular}{lcc}
+        \toprule
+        \textbf{Property} & \textbf{Design 1 (Rear)} & \textbf{Design 2 (Side)} \\
+        \midrule
+        Number of printed parts & 4 & 2 \\
+        Storage location & Rear & Sides \\
+        Arm movement to deposit & Overhead & Lateral \\
+        Imitation learning compatibility & Poor & Good \\
+        Base shape & Long and narrow & Short and wide \\
+        \bottomrule
+    \end{tabular}
+    \caption{Comparison of the two base designs}
+    \label{tab:DesignComparison}
+\end{table}
+
+\subsubsection{Base Design Results}
+Topology optimization reduced the mass of the base from 4.2~kg to 1.8~kg, about 57\%, while keeping it rigid enough for the task. Less material also meant shorter prints and therefore more design iterations, which sped up the development of the base and of the subsystems that depended on it. The remaining bottleneck was not the print time itself but the queue for the university printers.
+
+The MATLAB analysis and the NX simulations covered static stability and rigidity, but not the full picture, and real-life testing was essential. On the first iterations of design 1 the base was statically stable, but fast arm motions briefly tipped it and moved the whole robot. The static MATLAB model could not predict this. A revised version of design 1 reduced the effect, but it remained because of the overhead deposit motion, and it was only solved in design 2.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{Figures/Design1.png}
+    \caption{Design 1 assembly}
+    \label{fig:design1}
+\end{figure}
+
+Moving the bins to the sides in design 2 resulted in a wider but much shorter base. The ACT policies were retrained on this design, and because the arm now deposits objects with a short lateral motion instead of swinging over the chassis, the resets after a missed pick no longer shake the base the way they did on design 1. The front wheel and camera were also repositioned, giving the camera a better view of the floor and the classifier better input.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{Figures/Design2.jpeg}
+    \caption{Design 2 assembly}
+    \label{fig:design2}
+\end{figure}
+
+\newpage
+
+\section{Results}
+
+Subsystem-level results were already presented in the Core Components Development section: training metrics for the YOLO classifier, per-iteration outcomes for the ACT policies, and weight and stability results for the base. This section focuses on the integrated system: how the pieces behave together, how often the full pipeline succeeds, the failure modes that only emerge when the full pipeline runs end-to-end, and the limitations of the prototype as a whole.
+
+\subsection{Full System Integration Results}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{Figures/FinalProduct.png}
+    \caption{Final product}
+    \label{fig:final_product}
+\end{figure}
+After independently developing the base design, object classification system, and imitation learning policies, the final step of the project was integrating all subsystems into a single autonomous pipeline. Physically integrating the hardware components themselves was relatively straightforward, since the base was already designed around the robotic arm, cameras, and electronics (see \autoref{fig:final_product}).
+
+Therefore, most of the integration complexity came from the software, where the vision system, decision logic, and imitation learning policies all needed to operate together in real time. The goal of this integration was to allow the robot to continuously monitor its surroundings, identify an object, execute the correct sorting action, and then automatically return to monitoring the environment again without requiring user intervention.
+
+To achieve this, a custom Python control script was developed to coordinate the object classification model and the imitation learning policies. The script continuously monitors the live camera feed and runs object predictions in real time using the trained YOLO model. Instead of immediately reacting to a single prediction, the system aggregates prediction confidence values over a configurable time window.
+
+During this time window, the confidence values of the detected classes are summed. Afterward, the total confidence is compared against a computed threshold to determine whether the predictions were strong enough to trigger an action. To make this threshold intuitive and easy to tune, the main parameter represents the minimum average confidence required per frame.
+
+The total confidence threshold is computed using:
+
+\[
+\text{Threshold}_{total} =
+(\text{seconds}) \times
+(\text{frames per second}) \times
+(\text{minimum average confidence})
+\]
+
+This way, instead of reacting immediately to noisy detections, the system waits until the model has shown consistent confidence in a prediction over multiple frames before triggering the sorting behaviour. The imitation learning policy is executed if and only if the summed predictions exceed the threshold. And since each object category is linked to its own ACT policy, the predicted class determines which robotic manipulation behaviour is executed. For example, detecting the toy class triggers the toy sorting policy, while detecting scrap paper launches the corresponding paper sorting behaviour.
+
+Both the detector and the ACT policy need the same camera, and the operating system allows only one process to hold a camera device at a time. Releasing the camera from inside the detector proved unreliable, because a blocked frame read could keep the device open. We therefore run detection as a separate process that finds one object, reports its class and exits, which guarantees that the camera is free before the policy starts.
+
+After the robotic arm finishes executing the imitation learning trajectory and places the object into the bin, the system automatically returns to the monitoring phase and resumes object prediction. This creates a continuous autonomous loop. This integration successfully demonstrated the complete perception-to-action pipeline of the project, where computer vision and robotic manipulation work together in a fully autonomous sorting loop.
+
+\subsection{End-to-End Evaluation}\label{sec:e2e_eval}
+We did not run a test protocol during the project, so the end-to-end success rate was measured afterwards from the recordings. Every run of the final per-class ACT policies that had been saved to the Hugging Face Hub was watched and labelled by hand in October 2026; the labelling tool, the labels and the script that builds the tables are in the \texttt{eval/} folder of the repository. The runs come from two sessions: S1 in the lab on 10 June and S2 at the Demo Day stand on 12 June. Start positions and orientations were not controlled or written down. Each run lasts 20 seconds, and a run counts as a success when the object ends up in the correct bin within that time without help; runs where a person helped by hand count as failures. Of 119 recordings, 17 were left out: six with a single frame, nine with no object in reach, one cut short, and one where the toy policy was started while scrap paper lay on the table, which is a pipeline error rather than a policy error.
+
+\begin{table}[H]
+    \centering
+    \begin{tabular}{llrrrrr}
+        \toprule
+        Class & Session & Runs & Success & Helped & Failure & Success rate \\
+        \midrule
+        Toy & S1, lab & 4 & 3 & 0 & 1 & 3/4 \\
+        Toy & S2, Demo Day & 52 & 20 & 1 & 31 & 38\% \\
+        \textbf{Toy} & \textbf{both} & \textbf{56} & \textbf{23} & \textbf{1} & \textbf{32} & \textbf{41\%} \\
+        \midrule
+        Scrap paper & S1, lab & 8 & 1 & 3 & 4 & 1/8 \\
+        Scrap paper & S2, Demo Day & 38 & 11 & 1 & 26 & 29\% \\
+        \textbf{Scrap paper} & \textbf{both} & \textbf{46} & \textbf{12} & \textbf{4} & \textbf{30} & \textbf{26\%} \\
+        \bottomrule
+    \end{tabular}
+    \caption{End-to-end success of the final system, labelled from the recorded runs.}
+    \label{tab:e2e_success}
+\end{table}
+
+Missed grasps dominate the failures: 27 of 32 for the toy and 17 of 30 for scrap paper. Shaking or collisions account for 3 and 5, and scrap paper went into the wrong bin four times. In eight failures the arm did hold the object but never reached the bin, and in at least five of those the 20 seconds ran out. This matches the weak recovery after a missed pick described in the Imitation Learning section. The background also seems to matter. For the first part of S2 the camera looked into the exhibition hall, with people moving behind the object; after we put a cardboard partition behind the workspace, the success rate rose from 6 of 27 runs (22\%) to 25 of 63 (40\%), in the same direction for both classes. This fits the demonstrations having been recorded against a plain background, but the sample is too small to prove it (Fisher's exact test, $p = 0.15$), and the surface under the object also changed during the first half of the day.
+
+These numbers should be read with care. The sample is small and uncontrolled, S1 is too small to compare with S2, and the recordings do not store which policy ran: for scrap paper, the 40-episode policy was uploaded between S1 and S2 and is the one the integration code runs, so S2 most likely used it.
+
+\subsection{Limitations}
+Several limitations were found within the scope of this project. The current prototype operates from a fixed position, so the first physical limitation is one we anticipate for the future mobile version rather than one the current build runs into: the robot would not be able to pick up objects while driving at the same time, because the inertia from stopping and accelerating would reduce its accuracy and, in the worst case, could tip the whole robot over. It can be concluded that real-life testing is also required when creating a design, as some things are very difficult to accurately simulate and are just better to test and iterate until it is fixed. Secondly, the object classification relies on very large data sets, as without them, the certainty of the system is low, and it makes more mistakes. Especially if the goal is to create classes where testing is done with a large variety of objects, and not a proof of concept, where a reduced number of objects is used. The imitation learning policies are reliable for the objects and positions they were trained on, but every new object or class needs its own demonstrations, and recovery after a missed pick remains weak, as discussed in the Imitation Learning section. This could also be fixed physically with an improved gripper for the arm, which makes it easier to catch objects. Lastly, the biggest current limitation for our project is the autonomous room navigation, as it is out of the scope for this version of the prototype. The base currently built is meant to support the future addition of this and also to make it compatible with the currently built collection system. This is why it will be further explored in a future project, as for the moment the time constraints did not allow for it to be created. Finally, the integrated system was never evaluated with a test protocol: its success rate (41\% for the toy and 26\% for scrap paper, \autoref{tab:e2e_success}) was measured afterwards from uncontrolled recordings.
+
+ 
+\section{Reflection on Results}
+\subsection{Research Question Revisited}
+The research question of this project asked how autonomous robots could identify a variety of objects in a child-occupied environment, classify them, and sort them accordingly. Looking at the results of this project, the question was successfully answered with the proof of concept created and with its direction. The full pipeline was demonstrated to work from the classification to the imitation, meaning it could classify and then sort objects. It would run the classification algorithm and then select the correct imitation learning policy and place the object in the corresponding bin. The system is still a proof of concept: the robot sorts two kinds of items, toy and scrap paper, each represented by a single physical object rather than a broad category. A real-world version would need more and broader classes, which mainly requires more data and further iterations. It could then develop into a real-world solution. The three main subproblems were also addressed, even though more progress could be made, as the classification was set up together with the imitation attached and a mechanical design to use as a base for the system, which is a meaningful result for a 1-year and 3-person project.  
+
+\subsection{What Would We Do Differently}
+Reflecting on the project process and its final state, several things could be approached differently, given more time or a fresh start. Given more time, the most impactful change would have been to expand the datasets by a significant amount. This is because the current project is a proof of concept, which is missing data on a greater variety of objects in the classes, and more classes that are missing. In practice, this would mean testing with different toys and paper to deepen the classes, and creating other useful classes like recyclables, keys or organic trash. This would allow the proof of concept to move to a more customer-ready version; however, a longer time frame would be required for this. 
+
+A big change that would be done if this project were given a fresh start would be to start integrating the different parts earlier, as then the failure modes would be discovered much sooner. This would give a lot more time to further iterate and fix these issues to allow for a more successful final product. Things discovered, like changing the camera to a wider-angle camera or to a depth observing camera, would fix a lot of issues present in the imitation pick-up motion, and changing the clamp to one set for picking up these kinds of objects would also greatly facilitate the pickup motion of this robot and improve performance.
+
+The most important methodological change would be to define an evaluation protocol from the start. We demonstrated the full pipeline in person, but its success rate could only be measured afterwards from whatever runs happened to be recorded, without controlled positions or a fixed number of trials. A simple protocol would have been enough: a fixed set of test positions and orientations for each class, around twenty trials per class, and a record of every failure by type (missed detection, wrong class, missed grasp, wrong bin, failed recovery). Run after every new dataset or policy, it would have turned decisions such as the split architecture, the number of demonstrations or the move to side-mounted bins into measured comparisons instead of qualitative observations.
+
+\subsection{Potential Future Work}
+The current prototype successfully demonstrates the core concept of autonomous sorting, but currently it operates in a fixed position under the idea that it would simply be attached to a present working autonomous robot vacuum. However, this could be further expanded by giving the robot autonomous mobility by using the cameras. Transforming it from a stationary proof of concept to a fully working autonomous robot that can navigate a room, looking for objects and picking them up to later deposit them with the least amount of human interaction possible. 
+
+The mobile base was already designed with this in mind, with the tricycle setup for efficient mobility in tight spaces and its reduced size. With the added servo motors, it could be controlled similarly to the robot arm. The biggest challenge present would be the navigation setup, which tells the robot where to go and what to do. The next steps would be the following:
+\begin{itemize}
+    \item \textbf{On board computing:} Move the AI inference onto a Raspberry Pi or similar on-board computer, so the robot is no longer tethered to a laptop. This would require some serious exploration of what the best method would be.
+    \item \textbf{Specific room mapping:} A location mapping algorithm would be required so it can track its own position well. This is currently implemented in market autonomous vacuums; thus, inspiration could be taken from other projects. 
+    \item \textbf{Object search mode:} A navigation policy would be required, which constantly searches the room for objects using the classification algorithm and camera to scan for objects that are out of place. Thus, when it reaches the confidence threshold, the robot stops to perform the pickup motion and then continues searching. 
+    \item \textbf{Returning to home:} A docking behavior will have to be implemented to empty the robot's temporary storage when it's full, which would complete the autonomous loop and give a market-ready idea. 
+\end{itemize}
+
+\newpage
+ 
+\section{AI Tool Usage}
+\subsection{Usage of AI In Project}
+\subsubsection{Brainstorming}
+ChatGPT was used in the early phase of the project for preliminary research and brainstorming, when we had the LeRobot SO-101 arms available, but no specific task picked out for them yet. The scope was wide, because the arms can in principle pick up most small objects, and we needed to narrow down to something feasible within one year. We used ChatGPT to surface candidate use cases and weigh them against practical constraints like dataset availability and household relevance, which helped us shortlist the ideas worth discussing as a team. The toy-sorting direction came out of this phase.
+
+\subsubsection{Object Classification}
+ChatGPT was used to get familiar with the Ultralytics API, which is used for training YOLO. The Ultralytics documentation is extensive, so asking ChatGPT was a faster way to find specific information than searching through it ourselves.
+
+\subsubsection{Imitation Learning}
+Claude was used to debug the initial LeRobot installation problem on WSL, where the evdev Python dependency failed to build because of a kernel headers mismatch with the WSL-shipped kernel. The error trace was deep in a C build, but Claude narrowed the cause down quickly. We confirmed it against the LeRobot GitHub issue tracker and switched to a native Ubuntu install.
+
+It was also used to write and debug SLURM job scripts when we moved training to the TU/e HPC cluster. None of us had used SLURM before, so it took us from blank script to working job submission much faster than the cluster documentation alone would have, and pasting failed-job error output was usually enough to identify the cause.
+
+For the ACT presentation at the Honors AI track meeting, we used Claude to explain the CVAE objective and the action chunking mechanism in plain terms before reading the paper in detail. This made the paper itself much faster to work through. We verified the explanations against the original paper before presenting.
+
+Claude Code was also used to explore the LeRobot repository when we considered forking it to add a class-label input to the ACT policy. The recording, training and inference loops are spread across several files, and asking for a summary of which to change was faster than reading the source ourselves. This let us scope the fork quickly enough to decide it was too invasive for our time budget.
+
+Claude Code was used when writing and debugging the project's Python code, including the dataset recording scripts, the SLURM training jobs and the policy dispatch loop that connects the classifier to the ACT policies. It was most useful for tracing errors across the LeRobot codebase, where a failure in our script often originated several layers deep in the library.
+
+\subsubsection{Integration}
+ChatGPT was used to help debug errors we encountered while integrating the two models. The cause was inside the LeRobot library, which did not work properly with the integrated models, so we used ChatGPT to discuss potential root causes and how to troubleshoot them.
+
+\subsection{Usage of AI In Report}
+Claude was used to help draft and edit parts of the report text, which the team reviewed and revised.
+
+\newpage
+
+\section{Individual Contributions}
+\subsection{Francisco Fernández Gutiérrez}
+\subsubsection*{Role in the Team}
+My primary role in the team was to lead the mechanical designs required in this project, which in this project was the base design and any small modifications that took place. I mostly did this job alone, only with feedback from the group, as this design had to be perfect for all components to work well together. Beyond this, I also contributed to the broader project, firstly by working together with my two teammates to find an interesting project in the early stages of the project. We brainstormed individually and together, and presented the ideas together until we found a satisfactory idea. We also worked together in the early stages of the project, setting up the environment in which we were going to work. This took some time and critical thinking as we kept running into issues until we managed to get it working, and we could run the teleoperation, which was given with the robot arm kit. I also assisted with classifying the data for the classification system, as we had to classify objects in hundreds of pictures for an efficient model. Overall, we all somewhat divided the main tasks in this project, but then supported each other when we ran into issues or simply for the different perspective, which can help innovation.
+% Describe your specific role within the project team.
+\subsubsection*{Contribution to Team Process}
+The team worked without a set leadership structure, and decisions were made together as equals, making the meeting contributions fair. The main set role was Aleksandr's, with planning, as it was one of his goals, so he planned the time and place of most meetings. Communication throughout this project was good as we all kept weekly meetings and replied proactively through tools such as WhatsApp to ensure efficient communication and work pace. We would use this to engage with each other consistently and to be critical of each other to ensure that the final product was up to the standards of the course, and to also improve individually with soft skills and technical skills. We would ask each other questions about our work, and if there were time-consuming tasks, we would also help each other, or if we got stuck in a task, or if someone simply wanted to learn more about another's part. The team set a very flexible work structure to allow us to work more when more time is available, with a set of monthly core deliverables to ensure that we make good progress and do not fall behind. 
+\subsubsection*{Contribution to Team Deliverables}
+My main individual contribution to this project was the base design, which I did on Siemens NX. It began with research on Siemens NX tools to ensure I used the most up-to-date tools. Then I had to be up-to-date with any issues in the classification section and the imitation section to ensure that the design I created fit best for these other sections. This dictated the camera angles that were required, thus the camera position to ensure a good view of the ground, and the arm position to ensure a good reach, and many small changes that had to be made over the progress as we discovered new issues in our project. I also individually delivered a MATLAB code for the stability of this base design to ensure that the first designs already had a good initial condition, so fewer reprints and redesigns would be required, which greatly sped up the progress in all sections of the project. Together, we set up the whole project with the individual laptops so we could run the robot individually if needed. I also helped record data, and issues found when recording data were that things stopped working for unknown reasons due to small issues in the code used.
+In terms of the written report, first, I made a preliminary structure, which I then changed to an improved structure. I wrote the full base design section as it made sense to have the individuals who focused on each aspect of the project write it themselves. I also wrote the introduction, which Aleksandr partially rewrote, and I worked on the problem definition, which he then also altered. Afterward, I found a research question that fit best with what we did and elaborated upon it, and wrote a substantial part of the results and reflection sections in the document. We then checked all the different parts that everyone wrote to ensure that nothing was forgotten.
+% Describe your contribution to the project output and this report.
+\newpage
+
+\subsection{Rovshan Ayyubov}
+%\subsubsection*{Role in the Team}
+% Describe your specific role within the project team.
+%\subsubsection*{Contribution to Team Process}
+% Describe your contribution to the collaboration and project process.
+%\subsubsection*{Contribution to Team Deliverables}
+% Describe your contribution to the project output and this report.
+\subsubsection*{Role in the Team}
+My primary role in the team was leading the software and AI side of the project, mainly the object classification system and the final software integration. I was mainly responsible for developing the YOLO-based object detection pipeline, preparing and organizing the datasets, training the models, and connecting the classifier to the imitation learning policies, where I worked with my peer Aleksandr. 
+
+Besides the technical work, I also contributed during the early brainstorming phase of the project, where we explored different ideas for how the robot arms could be used in a practical and interesting way. Together with the team, we discussed possible applications and eventually decided on the autonomous sorting robot concept.
+
+\subsubsection*{Contribution to Team Process}
+The project was developed collaboratively without a strict hierarchy, and communication between team members was always active. I regularly participated in meetings and discussions. Since the main parts of the project depended on each other, I have also focused on communication on how to ensure compatibility between the vision and the imitation learning policies throughout the project.
+
+I also contributed to the team process by helping with pitching and presenting the project in TU/e Contest and intra-track events. This was something I specifically wanted to improve as part of my Personal Development Plan, so I had a priority in such roles. 
+
+\subsubsection*{Contribution to Team Deliverables}
+My main technical contribution to the project was the complete object classification subsystem. I collected and prepared the dataset, organized the image extraction pipeline from videos, manually labelled data using Label Studio together with my peer Francisco, trained the YOLO model, evaluated the results, and integrated the classifier into the final robotic pipeline. I also came up with and implemented the confidence prediction aggregation system that determines when the robot should trigger a sorting action instead of reacting immediately to noisy detections.
+
+I also contributed to the software integration of the project together with Aleksandr. This mainly involved connecting the trained YOLO classifier to the imitation learning policies so that the robot could autonomously detect an object, select the correct policy, execute the sorting action, and then return to monitoring the environment. During this stage, I generated scripts for this purpose and helped debugging.
+
+In terms of the written report, I mainly wrote the Object Classification section, Integration section, parts of the AI Tool Usage section. I also helped improve the structure and readability of the report.
+\newpage
+
+\subsection{Aleksandr Sharov}
+\subsubsection*{Role in the Team}
+My primary role was the imitation learning side of the project: getting LeRobot running on our hardware, recording the teleoperation datasets, and training the ACT policies, first on the TU/e HPC cluster and later on a local RTX 3070. On the integration side I worked together with Rovshan to connect the trained policies to the classifier so that the full perception-to-action loop runs end-to-end. I was also responsible for team coordination, which in practice meant scheduling our weekly meetings, booking project rooms on campus, and keeping track of what each team member was working on between meetings. In the early phase of the project I worked together with my teammates on the brainstorming and idea selection that led to the toy-sorting direction, and on the initial environment setup that got the teleoperation pipeline running for the first time.
+
+\subsubsection*{Contribution to Team Process}
+On the process side I handled the team's recurring logistics: setting up our weekly meetings, booking project rooms on campus, and making sure each meeting had a concrete agenda rather than turning into a status check. We used WhatsApp for day-to-day communication between meetings, which kept blockers visible and let us coordinate quickly when something needed a fast decision. I also handled the email correspondence with our project coaches, scheduling check-ins and sending progress updates.
+
+When my own work was less time-bound, I helped the other team members with their parts where I could, mostly small pieces of feedback on the base design and debugging questions on the object classification side. None of this was deep work on those subsystems, but it kept small blockers from carrying over between meetings.
+
+\subsubsection*{Contribution to Team Deliverables}
+My main technical deliverables are the imitation learning subsystem and the part of the integration that runs on top of it. This covers the LeRobot installation and arm calibration setup, which Francisco, Rovshan and I worked through together in the early weeks, the teleoperation and dataset collection workflow for the tabletop and grid datasets, the training pipeline (first as SLURM jobs on the TU/e HPC cluster, later on a local GPU), and the per-class ACT policies. Francisco and Rovshan both helped record demonstrations during the grid data collection phase, which sped that step up noticeably. The Python control script that connects the classifier to the ACT policies was built together with Rovshan: he implemented the confidence aggregation that decides when a detection is stable enough to act on, and I implemented the policy dispatch and execution loop on top of that. For the report, I wrote the Imitation Learning section and the corresponding parts of the Results and Reflection chapters, and contributed to the Introduction, the Problem Definition, the Approach and Methods section, and the Decisions and Justifications subsection.
+
+\newpage
+ 
+% Creates references using the Biblatex 
+\section{References}\label{sec:references}
+\printbibliography[heading=none]
+\nocite{*}
+\newpage
+\end{document}
